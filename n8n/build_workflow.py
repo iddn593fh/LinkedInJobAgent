@@ -87,7 +87,6 @@ def telegram(name, position, chat_id, cred_id, text, **extra):
 def build(chat_id, cred_id, test=False):
     env = ("JOBAGENT_DB=/opt/jobagent/test.db JOBAGENT_LOG=/opt/jobagent/logs/test.log " if test
            else "JOBAGENT_LOG=/opt/jobagent/logs/jobagent.log ")
-    fetch_args = " --file samples/alert-2026-03-01.eml" if test else ""
     nodes = []
     # A manual trigger in both: "Run now" in the UI, and the start node `n8n execute` needs.
     triggers = [node("Manual run", "n8n-nodes-base.manualTrigger", 1, [0, 420], {})]
@@ -96,7 +95,7 @@ def build(chat_id, cred_id, test=False):
                              {"rule": {"interval": [{"field": "cronExpression", "expression": "0 10 * * *"}]}}))
     nodes += triggers + [
         node("Fetch jobs", "n8n-nodes-base.executeCommand", 1, [240, 300],
-             {"command": CLI.format(env=env) + " fetch" + fetch_args},
+             {"command": CLI.format(env=env) + " fetch --source search"},
              onError="continueErrorOutput",
              notes="Collect, triage, enrich, judge (20-30 min). JSON on stdout, progress on stderr."),
         node("Parse", "n8n-nodes-base.code", 2, [480, 280], {"jsCode": PARSE_JS},
