@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from judge import decide, excerpt, judge, triage
+from judge import decide, excerpt, judge, title_guard, triage, triage_label
 from llm import LLMBadOutput, LLMClient, LLMStop, pack, parse_json
 
 CFG = {"base_url": "https://llm.test/v1", "model": "m", "safety": 1.0,
@@ -65,8 +65,8 @@ def triage_handler(labels):
     return h
 
 
-def jobs(n, desc=None):
-    return [{"job_id": str(i), "fingerprint": f"fp{i}", "title": f"Security Engineer {i}",
+def jobs(n, desc=None, title="Security Engineer {}"):
+    return [{"job_id": str(i), "fingerprint": f"fp{i}", "title": title.format(i),
              "company": "Acme", "location": "Remote", "description": desc} for i in range(n)]
 
 
@@ -182,6 +182,65 @@ class DecideTest(unittest.TestCase):
         # real reply for a "5+ years" posting
         self.assertEqual(decide({**self.base, "seniority_fit": "too_junior", "yoe_required": 5}), "send")
 
+    def test_six_years_stays_too_senior(self):
+        # 2026-12-08: the band is 2-5, a 6+ year minimum is not rescued
+        self.assertEqual(decide({**self.base, "seniority_fit": "role_too_senior", "yoe_required": 6}), "reject")
+
+    def test_code_review_appsec_at_high_payer_sends(self):
+        d = lambda **kw: decide({**self.base, "offensive_work": "minor", **kw})
+        self.assertEqual(d(code_review_bounty=True), "send")
+        self.assertEqual(d(code_review_bounty=True, comp_fit="unclear"), "reject")
+        self.assertEqual(d(code_review_bounty=False), "reject")
+        self.assertEqual(d(code_review_bounty=True, role_type="tooling"), "reject")
+        self.assertEqual(d(code_review_bounty=True, seniority_fit="role_too_senior"), "reject")
+
+    def test_title_guard_overrides_labels(self):
+        job = lambda t, loc="San Francisco, CA": {"title": t, "location": loc}
+        self.assertEqual(decide(self.base, job("Principal Security Researcher")), "reject")
+        self.assertEqual(decide(self.base, job("Cyber Red Team Lead Operator")), "reject")
+        self.assertEqual(decide(self.base, job("[Buenos Aires] Product Security Engineer")), "reject")
+        self.assertEqual(decide(self.base, job("Senior Product Security Engineer")), "send")
+
+
+class TitleRulesTest(unittest.TestCase):
+    def test_guard(self):
+        g = lambda t, loc="United States": title_guard({"title": t, "location": loc})
+        for t in ("Principal Security Researcher", "AI Safety & Red Teaming Lead",
+                  "Staff Offensive Security Engineer", "Director, Product Security",
+                  "Junior Penetration Tester", "Security Engineering Intern",
+                  "Application Security Engineer Senior NordVPN Poland Remote Engineering",
+                  "[Buenos Aires] Product Security Engineer", "Malware Analyst/Reverse Engineer",
+                  "Product Security Analyst 3", "Senior Security Analyst", "SOC Engineer",
+                  "Detection Engineer"):
+            self.assertIsNotNone(g(t), t)
+        for t in ("Senior Product Security Engineer", "Member of Technical Staff - Security Research",
+                  "Penetration Testing, Associate Vice President", "Exploitation Analyst",
+                  "Security Engineer, Offensive Security", "Senior Application Security Engineer",
+                  "Red Team Operator", "Sr. Offensive Security Engineer (Starshield)",
+                  "Security Engineer (New Mexico)", "Security Engineer SoC, Devices and Services Security",
+                  "Security Researcher - Bot Detection Adversarial Research - USA"):
+            self.assertIsNone(g(t), t)
+        self.assertIsNone(g("Senior Offensive Security Consultant - Remote (USA)"))
+
+    def test_triage_rescue(self):
+        lab = lambda t, l="no": triage_label({"title": t, "location": "United States"}, l)
+        # offensive or generic security / AppSec titles: the posting decides, never "no"
+        for t in ("Senior Product Security Engineer", "Senior Vulnerability Researcher",
+                  "Senior Application Security Engineer", "Security Engineer",
+                  "Software Security Engineer", "Reverse Engineer/Developer"):
+            self.assertEqual(lab(t), "maybe", t)
+        self.assertEqual(lab("Senior Product Security Engineer", "yes"), "yes")
+        # families that stay out
+        for t in ("Cloud Security Engineer", "Network Security Engineer", "GRC Security Engineer",
+                  "Security Platform Engineer", "Software Engineer", "Data Scientist",
+                  "Splunk Security Engineer", "Defensive Cybersecurity Engineer/Blue Team",
+                  "IT Security Engineer - Top Secret Clearance", "Sr. OT Security Engineer",
+                  "Security Engineer (Vulnerability Management)"):
+            self.assertEqual(lab(t), "no", t)
+        # guarded titles are "no" even when the model says yes
+        self.assertEqual(lab("Principal Product Security Engineer", "yes"), "no")
+        self.assertEqual(lab("Malware Analyst", "maybe"), "no")
+
 
 class BadOutputTest(unittest.TestCase):
     def test_json_validate_failed_is_not_a_run_stop(self):
@@ -246,7 +305,7 @@ class TriageTest(unittest.TestCase):
         p = FakeProvider(handler=triage_handler(lambda t: "no" if t.endswith("3") else "yes"))
         c, _, _ = make_client(p)
         got = {}
-        triage(c, jobs(200), CFG, lambda j, l: got.__setitem__(j["job_id"], l))
+        triage(c, jobs(200, title="Role {}"), CFG, lambda j, l: got.__setitem__(j["job_id"], l))
         self.assertEqual(len(got), 200)
         self.assertEqual(got["3"], "no")
         self.assertEqual(got["4"], "yes")
@@ -256,7 +315,7 @@ class TriageTest(unittest.TestCase):
         p = FakeProvider(handler=lambda u: json.dumps({"results": [{"id": 1, "t": "no"}]}))
         c, _, _ = make_client(p)
         got = {}
-        triage(c, jobs(3), CFG, lambda j, l: got.__setitem__(j["job_id"], l))
+        triage(c, jobs(3, title="Role {}"), CFG, lambda j, l: got.__setitem__(j["job_id"], l))
         self.assertEqual(got, {"0": "no", "1": "maybe", "2": "maybe"})
 
     def test_budget_stop_leaves_rest_untriaged(self):

@@ -17,8 +17,7 @@ from parsing import fingerprint, parse_salary
 
 
 def merge_cards(cards):
-    """One card per job ID across emails and searches; the first copy wins, sources accumulate.
-    Email cards go first so the alert's salary line is kept when a search card lacks one."""
+    """One card per job ID across searches. The first copy wins and sources accumulate."""
     by_id = {}
     for c in cards:
         src = c.get("source")

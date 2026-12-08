@@ -14,13 +14,6 @@ import linkedin_source
 from test_llm import CFG, FakeProvider, make_client as make_llm_client
 from test_search_enrich import POSTING, FakeClient, search_card
 
-ALERT = """<p>30+ new jobs in United States match your preferences.</p>
-<table><tr><td><a href="https://www.linkedin.com/comm/jobs/view/4400000001/?trk=x">Application Security Engineer</a>
-<p>Acme · Remote</p></td></tr></table>"""
-
-EMAIL = {"uid": "1", "subject": "Your job alert", "from": "jobalerts-noreply@linkedin.com",
-         "date": None, "html": ALERT}
-
 SEARCH_PAGE = (search_card("4400000001", "Application Security Engineer", "Acme", "Remote")
                + search_card("4400000002", "Product Security Engineer II (Remote)", "Globex", "Seattle, WA")
                + search_card("4400000003", "SOC Analyst", "Initech", "Austin, TX"))
@@ -56,7 +49,7 @@ class CliCycleTest(unittest.TestCase):
         self.env.stop()
         self.tmp.cleanup()
 
-    def run_cli(self, argv, stdin="", responses=(), emails=(), llm=True):
+    def run_cli(self, argv, stdin="", responses=(), llm=True):
         client = FakeClient(responses)
 
         def make_llm(conn):
@@ -69,7 +62,6 @@ class CliCycleTest(unittest.TestCase):
         with mock.patch.object(linkedin_source, "make_client", return_value=client), \
              mock.patch.object(linkedin_source, "make_llm", side_effect=make_llm), \
              mock.patch.object(linkedin_source, "load_searches", return_value=[{"keywords": "appsec"}]), \
-             mock.patch.object(linkedin_source, "load_emails", return_value=list(emails)), \
              mock.patch.object(linkedin_source, "load_env"), \
              mock.patch.object(linkedin_source, "load_config", return_value=CFG), \
              mock.patch("sys.stdin", io.StringIO(stdin)), redirect_stdout(out), redirect_stderr(err):
@@ -81,13 +73,11 @@ class CliCycleTest(unittest.TestCase):
         return json.loads(out), client
 
     def test_full_cycle(self):
-        data, li = self.fetch(responses=[SEARCH_PAGE, POSTING, POSTING], emails=[EMAIL])
+        data, li = self.fetch(responses=[SEARCH_PAGE, POSTING, POSTING])
         st = data["stats"]
-        self.assertEqual((st["raw_cards"], st["cards"], st["new"]), (4, 3, 3))
+        self.assertEqual((st["raw_cards"], st["cards"], st["new"]), (3, 3, 3))
         self.assertEqual((st["triaged"], st["triage_pass"], st["enriched"]), (3, 2, 2))
         self.assertEqual((st["judged"], st["send"], st["pending"]), (2, 1, 0))
-        self.assertEqual(st["truncated_alerts"], 1)
-        self.assertEqual((st["email_cards"], st["email_only"]), (1, 0))
         self.assertEqual(len(li.calls), 3)                   # 1 search page + 2 postings, no SOC fetch
 
         self.assertEqual([c["job_key"] for c in data["candidates"]], ["4400000001"])
@@ -117,34 +107,31 @@ class CliCycleTest(unittest.TestCase):
         self.assertEqual(len(self.provider.bodies), n_llm)   # no LLM calls either
 
         out, _ = self.run_cli(["stats"])
-        self.assertIn("1 unique jobs, 0 never returned by a search", out)
         self.assertIn("LLM today (UTC): 2 / 1000 requests", out)
 
     def test_unsent_send_is_offered_again(self):
         """Crash between fetch and mark-notified: the job comes back on the next run."""
-        self.fetch(responses=[SEARCH_PAGE, POSTING, POSTING], emails=[EMAIL])
-        data, _ = self.fetch(responses=[], emails=[])
+        self.fetch(responses=[SEARCH_PAGE, POSTING, POSTING])
+        data, _ = self.fetch(responses=[])
         self.assertEqual([c["job_key"] for c in data["candidates"]], ["4400000001"])
 
-    def test_linkedin_block_keeps_email_jobs_for_next_run(self):
-        data, _ = self.fetch(responses=[429], emails=[EMAIL])
+    def test_linkedin_block_keeps_pending_jobs_for_next_run(self):
+        data, _ = self.fetch(responses=[search_card("4400000001", "Application Security Engineer", "Acme", "Remote"), 429])
         self.assertEqual(data["stats"]["stopped"], "LinkedIn returned 429")
         self.assertEqual(data["candidates"], [])             # triaged yes, waiting for enrichment
         self.assertEqual(data["stats"]["pending"], 1)
-        self.assertEqual(data["stats"]["email_only"], 1)
-        data, _ = self.fetch(responses=["", POSTING], emails=[])   # empty search page, then the posting
+        data, _ = self.fetch(responses=["", POSTING])   # empty search page, then the posting
         self.assertEqual([c["job_key"] for c in data["candidates"]], ["4400000001"])
         self.assertEqual(data["candidates"][0]["judged_on"], "posting")
 
     def test_no_llm_key_collects_only(self):
-        data, li = self.fetch(responses=[SEARCH_PAGE], emails=[EMAIL], llm=False)
+        data, li = self.fetch(responses=[SEARCH_PAGE], llm=False)
         self.assertEqual((data["stats"]["cards"], data["stats"]["triaged"]), (3, 0))
         self.assertEqual(data["stats"]["pending"], 3)
         self.assertEqual(len(li.calls), 1)
 
     def test_debug_keeps_nothing(self):
-        out, _ = self.run_cli(["debug", "--llm"], responses=[SEARCH_PAGE, POSTING, POSTING],
-                              emails=[EMAIL])
+        out, _ = self.run_cli(["debug", "--llm"], responses=[SEARCH_PAGE, POSTING, POSTING])
         self.assertIn("[SEND] Application Security Engineer", out)
         self.assertIn("[REJECT] Product Security Engineer II (Remote)", out)
         conn = db.connect()

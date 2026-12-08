@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS jobs_fingerprint ON jobs(fingerprint);
 
--- Every time a job card is seen: which run, from which email or search.
+-- Every time a job card is seen: which run, from which search.
 CREATE TABLE IF NOT EXISTS sightings (
     run_id   INTEGER NOT NULL,
     job_id   TEXT NOT NULL,
@@ -53,15 +53,11 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     started_at       TEXT NOT NULL,
     finished_at      TEXT,
     hours            INTEGER,
-    emails           INTEGER DEFAULT 0,
     raw_cards        INTEGER DEFAULT 0,
     search_requests  INTEGER DEFAULT 0,
     searches_capped  INTEGER DEFAULT 0,
     cards            INTEGER DEFAULT 0,      -- unique jobs this run
     new              INTEGER DEFAULT 0,      -- ...not already sent
-    email_cards      INTEGER DEFAULT 0,      -- unique jobs seen in alert emails
-    email_only       INTEGER DEFAULT 0,      -- ...of which no search returned
-    email_only_pass  INTEGER DEFAULT 0,      -- ...of which the LLM said send
     triaged          INTEGER DEFAULT 0,
     triage_pass      INTEGER DEFAULT 0,
     enriched         INTEGER DEFAULT 0,
@@ -71,16 +67,15 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     llm_requests     INTEGER DEFAULT 0,
     llm_tokens       INTEGER DEFAULT 0,
     pending          INTEGER DEFAULT 0,      -- jobs left for the next run (LLM budget / enrichment)
-    truncated_alerts INTEGER DEFAULT 0,
     stopped          TEXT,                   -- why LinkedIn or LLM work stopped early, if it did
     error            TEXT
 );
 """
 
-RUN_COUNTERS = ("emails", "raw_cards", "search_requests", "searches_capped", "cards", "new",
-                "email_cards", "email_only", "email_only_pass", "triaged", "triage_pass",
+RUN_COUNTERS = ("raw_cards", "search_requests", "searches_capped", "cards", "new",
+                "triaged", "triage_pass",
                 "enriched", "judged", "send", "notified", "llm_requests", "llm_tokens", "pending",
-                "truncated_alerts", "stopped")
+                "stopped")
 
 
 def now():
@@ -353,24 +348,6 @@ def add_to_latest_run(conn, column, amount):
         f"UPDATE agent_runs SET {column} = {column} + ? "
         "WHERE id = (SELECT MAX(id) FROM agent_runs)", (amount,))
     conn.commit()
-
-
-def email_value(conn, runs=30):
-    """Is the alert email still pulling its weight? Over the last `runs` runs: unique jobs seen
-    in emails, how many of those no search returned, and how many email-only jobs were sent."""
-    if conn is None:
-        return None
-    ids = "SELECT id FROM agent_runs ORDER BY id DESC LIMIT ?"
-    row = conn.execute(f"""
-        WITH email_jobs AS (SELECT DISTINCT job_id FROM sightings
-                            WHERE source = 'email' AND run_id IN ({ids})),
-             searched AS (SELECT DISTINCT job_id FROM sightings WHERE source LIKE 'search:%')
-        SELECT COUNT(*) AS email_jobs,
-               SUM(e.job_id NOT IN (SELECT job_id FROM searched)) AS email_only,
-               SUM(e.job_id NOT IN (SELECT job_id FROM searched) AND j.notified_at IS NOT NULL)
-                   AS email_only_sent
-        FROM email_jobs e JOIN jobs j ON j.job_id = e.job_id""", (runs,)).fetchone()
-    return {k: row[k] or 0 for k in ("email_jobs", "email_only", "email_only_sent")}
 
 
 def run_history(conn, limit=30):

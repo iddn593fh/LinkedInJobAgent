@@ -19,9 +19,9 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import db
-from email_parser import parse_alert_html
-from imap_source import Mailbox, load_env, read_local_file
+from config import load_env
 from linkedin_http import GuestClient, parse_range
+from judge import title_guard
 from llm import LLMClient, load_config
 from logutil import log
 from pipeline import merge_cards, prepare, run_stages, store
@@ -30,8 +30,8 @@ from search_source import load_searches, run_searches
 
 def add_run_args(p):
     p.add_argument("--hours", type=int, default=24)
-    p.add_argument("--source", choices=("all", "search", "email"), default="all",
-                   help="where cards come from (default: guest search + alert emails)")
+    # Accept the argument used by previously published workflows.
+    p.add_argument("--source", choices=("search",), help=argparse.SUPPRESS)
     p.add_argument("--max-pages", type=int, default=5,
                    help="result pages (10 jobs each) per search unless searches.yaml sets max_pages; "
                         "results are relevance-ranked, so later pages are mostly noise")
@@ -41,7 +41,7 @@ def add_run_args(p):
                    help="seconds before the first page of each new search (default 30-60)")
     p.add_argument("--max-minutes", type=float, default=60,
                    help="wall-clock budget for all LinkedIn requests (searches + enrichment)")
-    p.add_argument("--max-429", type=int, default=60,
+    p.add_argument("--max-429", type=int, default=100,
                    help="LinkedIn 429s tolerated per run before stopping (each request is retried "
                         "up to 3 times 5-15s apart; 3 requests in a row failing also stops the run; "
                         "403/999 stop at once)")
@@ -53,35 +53,6 @@ def add_run_args(p):
                    help="unfinished jobs seen within this many days are retried")
     p.add_argument("--title-only-after-hours", type=float, default=30,
                    help="a triage survivor still not enriched after this long is judged on its card")
-
-
-def load_emails(args):
-    if getattr(args, "file", None):
-        return [read_local_file(f) for f in args.file]
-    with Mailbox(readonly=True) as mb:
-        return mb.alert_emails(args.hours)
-
-
-def collect(args, client):
-    """Cards from every enabled source. Returns (cards, report) where report has
-    per-email and per-search details for display and run stats."""
-    report = {"emails": [], "searches": [], "truncated": 0}
-    cards = []
-    if args.source in ("all", "email"):
-        for e in load_emails(args):
-            parsed = parse_alert_html(e["html"])
-            n_see = parsed["see_all"]
-            truncated = n_see is not None and n_see > len(parsed["cards"])
-            report["truncated"] += int(truncated)
-            report["emails"].append({**e, "cards": parsed["cards"], "see_all": n_see,
-                                     "truncated": truncated})
-            for c in parsed["cards"]:
-                cards.append({**c, "source": "email"})
-    if args.source in ("all", "search"):
-        found, report["searches"] = run_searches(client, load_searches(), args.hours, args.max_pages,
-                                                 search_delay=args.search_delay)
-        cards.extend(found)
-    return cards, report
 
 
 def make_client(args):
@@ -114,35 +85,26 @@ def scratch_db():
 
 
 def execute(args, conn, li_client, llm_client, llm_cfg, run_id, log):
-    log(f"run {run_id or 'debug'}: collecting (source {args.source}, last {args.hours}h)")
-    raw, report = collect(args, li_client)
-    log(f"collected {len(raw)} cards from {len(report['emails'])} email(s) and "
-        f"{len(report['searches'])} search(es)")
+    log(f"run {run_id or 'debug'}: collecting LinkedIn jobs (last {args.hours}h)")
+    raw, searches = run_searches(li_client, load_searches(), args.hours, args.max_pages,
+                                search_delay=args.search_delay)
+    log(f"collected {len(raw)} cards from {len(searches)} search(es)")
     cards = prepare(merge_cards(raw), conn)
     store(conn, cards, run_id)
     stages = run_stages(conn, li_client, llm_client, llm_cfg, args, log)
     log(f"linkedin: {li_client.summary()}")
 
-    stats = dict(emails=len(report["emails"]), raw_cards=len(raw), cards=len(cards),
+    stats = dict(raw_cards=len(raw), cards=len(cards),
                  new=sum(not c["already_sent"] for c in cards),
                  search_requests=li_client.requests,
-                 searches_capped=sum(s["capped"] for s in report["searches"]),
-                 truncated_alerts=report["truncated"],
+                 searches_capped=sum(s["capped"] for s in searches),
                  llm_requests=llm_client.requests if llm_client else 0,
                  llm_tokens=llm_client.tokens if llm_client else 0,
                  pending=db.count_pending(conn, args.backlog_days), **stages)
     stats["stopped"] = "; ".join(x for x in (
         li_client.stop_reason(), llm_client.stopped if llm_client else None) if x) or None
 
-    email_only = [c for c in cards if "email" in c["sources"]
-                  and not any(s.startswith("search:") for s in c["sources"])]
-    stats["email_cards"] = sum("email" in c["sources"] for c in cards)
-    stats["email_only"] = len(email_only)
-    stats["email_only_pass"] = 0
-    for c in email_only:
-        j = db.get_job(conn, c["job_id"])
-        stats["email_only_pass"] += bool(j and j["verdict"] and j["verdict"].get("verdict") == "send")
-    return stats, report, cards
+    return stats, searches, cards
 
 
 def _money(lo, hi):
@@ -188,8 +150,6 @@ def candidate(j, locations=None):
 # --- debug -------------------------------------------------------------------
 
 def cmd_debug(args):
-    if args.file:
-        args.source = "email"
     conn = scratch_db()
     real = db.connect(readonly=True)
     li = make_client(args)
@@ -201,7 +161,7 @@ def cmd_debug(args):
             raise SystemExit("--llm needs LLM_API_KEY in .env")
 
     print(f"DB: {db.db_path()} ({'copied to scratch' if real else 'absent - starting empty'}); nothing is kept")
-    print(f"source: {args.source} | hours: {args.hours} | max-pages {args.max_pages} | "
+    print(f"hours: {args.hours} | max-pages {args.max_pages} | "
           f"page-delay {args.page_delay[0]:g}-{args.page_delay[1]:g}s | search-delay "
           f"{args.search_delay[0]:g}-{args.search_delay[1]:g}s | LinkedIn budget {args.max_minutes:g} min | "
           f"enrich: {'on, cap %d' % args.enrich_cap if args.enrich else 'off'} | LLM: "
@@ -209,18 +169,9 @@ def cmd_debug(args):
              f"{llm_client.tokens_left_today():,} tokens left today)" if llm_client else "off (use --llm)")
           + "\n")
 
-    stats, report, cards = execute(args, conn, li, llm_client, llm_cfg, None, print)
+    stats, searches, cards = execute(args, conn, li, llm_client, llm_cfg, None, print)
 
-    for e in report["emails"]:
-        date = e["date"].isoformat(timespec="minutes") if e["date"] else "?"
-        print(f"EMAIL {date}  {e['subject']}")
-        print(f"  cards parsed: {len(e['cards'])}   alert total: {e['see_all'] if e['see_all'] is not None else '-'}"
-              + (f"   ** TRUNCATED: {e['see_all'] - len(e['cards'])} not in the email **" if e["truncated"] else ""))
-        if not e["html"]:
-            print("  !! no text/html part")
-        for c in e["cards"]:
-            print(f"    - {c['title']}  |  {c['company']}  |  {c['location']}")
-    for s in report["searches"]:
+    for s in searches:
         print(f"SEARCH {s['keywords']!r}: {s['cards']} cards in {s['pages']} page(s)"
               + ("   (page limit reached)" if s["capped"] else "   (ran dry)" if not s["stopped"] else "")
               + (f"   [stopped: {s['stopped']}]" if s["stopped"] else ""))
@@ -261,17 +212,12 @@ def cmd_debug(args):
                 print(f"  - {c['title']}  |  {c['company']}")
 
     print("\n" + "=" * 100)
-    print("funnel: emails {emails} | raw cards {raw_cards} -> unique {cards} -> new {new} -> "
+    print("funnel: raw cards {raw_cards} -> unique {cards} -> new {new} -> "
           "triaged {triaged} (pass {triage_pass}) -> enriched {enriched} -> judged {judged} -> "
           "send {send}".format(**stats))
     print(f"LinkedIn requests {stats['search_requests']} | LLM {stats['llm_requests']} requests, "
-          f"{stats['llm_tokens']:,} tokens | left for next run {stats['pending']} | "
-          f"email jobs {stats['email_cards']} (not found by any search {stats['email_only']}) | "
-          f"truncated alerts {stats['truncated_alerts']}"
+          f"{stats['llm_tokens']:,} tokens | left for next run {stats['pending']}"
           + (f" | stopped: {stats['stopped']}" if stats["stopped"] else ""))
-    alerts = report["emails"]
-    if alerts and not any(e["cards"] for e in alerts):
-        print("!! job-alert emails arrived but 0 cards parsed: the parser may not match this template")
     if stats["triaged"] and not stats["triage_pass"]:
         print("!! triage passed nothing: check searches.yaml or the triage prompt")
 
@@ -279,8 +225,6 @@ def cmd_debug(args):
 # --- fetch / mark-notified / stats --------------------------------------------
 
 def cmd_fetch(args):
-    if args.file:
-        args.source = "email"
     conn = db.connect()
     run_id = db.start_run(conn, args.hours)
     li = make_client(args)
@@ -288,7 +232,7 @@ def cmd_fetch(args):
     if llm_client is None and not args.no_llm:
         log("!! LLM_API_KEY not set: collecting only, nothing will be judged")
     try:
-        stats, report, cards = execute(args, conn, li, llm_client, llm_cfg, run_id, log)
+        stats, searches, cards = execute(args, conn, li, llm_client, llm_cfg, run_id, log)
         db.finish_run(conn, run_id, stats)
     except Exception as e:
         db.finish_run(conn, run_id, {}, error=f"{type(e).__name__}: {e}")
@@ -297,14 +241,10 @@ def cmd_fetch(args):
         json.dump({"stats": {"run_id": run_id, "error": str(e)}, "candidates": []}, sys.stdout)
         sys.exit(1)
 
-    if args.mark_read and report["emails"]:
-        with Mailbox(readonly=False) as mb:
-            mb.mark_seen([e["uid"] for e in report["emails"] if e.get("uid")])
-
     stats["run_id"] = run_id
-    stats["searches"] = report["searches"]
+    stats["searches"] = searches
     json.dump({"stats": stats, "candidates": [candidate(j, db.locations(conn, j["fingerprint"]))
-                                             for j in db.to_send(conn)]},
+                                             for j in db.to_send(conn) if not title_guard(j)]},
               sys.stdout, indent=1)
     print()
 
@@ -324,12 +264,11 @@ def cmd_stats(args):
     if not rows:
         print("no runs recorded")
         return
-    cols = [("started_at", "started (UTC)", 19), ("emails", "email", 5), ("raw_cards", "raw", 4),
+    cols = [("started_at", "started (UTC)", 19), ("raw_cards", "raw", 4),
             ("cards", "uniq", 4), ("new", "new", 4), ("triaged", "tri", 4), ("triage_pass", "t-ok", 4),
             ("enriched", "enr", 4), ("judged", "jdg", 4), ("send", "send", 4), ("notified", "sent", 4),
             ("pending", "left", 4), ("llm_requests", "llm-r", 5), ("llm_tokens", "llm-tok", 7),
-            ("search_requests", "li-r", 4), ("email_only", "e-only", 6),
-            ("email_only_pass", "e-send", 6), ("truncated_alerts", "trunc", 5)]
+            ("search_requests", "li-r", 4)]
     print("  ".join(h.rjust(w) if k != "started_at" else h.ljust(w) for k, h, w in cols) + "  notes")
     for r in rows:
         cells = [str(r[k] if r[k] is not None else "-")[:w] for k, _, w in cols]
@@ -338,11 +277,6 @@ def cmd_stats(args):
         notes = "; ".join(x for x in (r.get("stopped"), r.get("error") and f"ERROR {r['error']}",
                                        None if r.get("finished_at") else "unfinished") if x)
         print(line + "  " + notes)
-    v = db.email_value(conn, args.limit)
-    print(f"\nalert emails, last {len(rows)} run(s): {v['email_jobs']} unique jobs, "
-          f"{v['email_only']} never returned by a search, {v['email_only_sent']} of those sent to Telegram")
-    print("  e-only / sent near 0 for a few weeks -> the guest searches cover the alerts; "
-          "consider --source search")
     req, tok = db.llm_usage_today(conn)
     lim = load_config()["limits"]
     print(f"LLM today (UTC): {req} / {lim['rpd']} requests, {tok:,} / {lim['tpd']:,} tokens")
@@ -380,8 +314,6 @@ def main(argv=None):
 
     p = sub.add_parser("debug", help="full run on a scratch DB copy, print every step, keep nothing")
     add_run_args(p)
-    p.add_argument("--file", action="append",
-                   help="parse a saved .eml or .html instead of IMAP (repeatable)")
     p.add_argument("--llm", action="store_true",
                    help="also run the LLM stages (uses today's LLM budget)")
     p.set_defaults(func=cmd_debug)
@@ -389,9 +321,6 @@ def main(argv=None):
     p = sub.add_parser("fetch", help="full run, store everything, print JSON for n8n")
     add_run_args(p)
     p.add_argument("--no-llm", action="store_true", help="collect and enrich only")
-    p.add_argument("--mark-read", action="store_true", help="mark processed alert emails as read")
-    p.add_argument("--file", action="append",
-                   help="use a saved .eml or .html instead of IMAP (repeatable; for testing)")
     p.set_defaults(func=cmd_fetch)
 
     p = sub.add_parser("mark-notified", help="read job_keys from stdin, set notified_at")

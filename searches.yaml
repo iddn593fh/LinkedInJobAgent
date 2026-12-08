@@ -12,12 +12,17 @@
 # and `remote: true` to restrict to remote roles.
 defaults:
   geo_id: 103644278
+# 2026-12-08 probe (20 pages per search): strong offensive titles sit on pages 1-5; red team,
+# penetration testing and vulnerability research go to 8 pages to catch odd titles at the edge.
 searches:
   - keywords: application security
   - keywords: product security
   - keywords: offensive security
   - keywords: red team
+    max_pages: 8
   - keywords: penetration testing
+    max_pages: 8
   - keywords: vulnerability research
+    max_pages: 8
   - keywords: security researcher
   - keywords: security engineer

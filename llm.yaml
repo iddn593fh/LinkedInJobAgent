@@ -21,7 +21,7 @@ limits:
   context: 131072  # model context window
 safety: 0.8        # use at most 80% of every limit; token counts are estimates
 
-triage_batch_max: 80     # titles per stage-A request (also bounded by tpm)
+triage_batch_max: 40     # titles per stage-A request (also bounded by tpm)
 judge_batch_max: 10      # postings per stage-B request (also bounded by tpm)
 judge_desc_chars: 3500   # posting excerpt per job; the opening + experience/pay/level lines
 

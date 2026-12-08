@@ -130,7 +130,7 @@ class DbTest(unittest.TestCase):
 
     def test_run_bookkeeping(self):
         rid = db.start_run(self.conn, 26)
-        db.finish_run(self.conn, rid, {"emails": 3, "cards": 20, "triage_pass": 4})
+        db.finish_run(self.conn, rid, {"cards": 20, "triage_pass": 4})
         db.add_to_latest_run(self.conn, "notified", 2)
         r = db.run_history(self.conn)[0]
         self.assertEqual((r["cards"], r["triage_pass"], r["notified"]), (20, 4, 2))

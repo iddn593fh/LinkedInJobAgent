@@ -5,11 +5,10 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from email_parser import parse_alert_html
 from enrich import parse_posting_html
 from linkedin_http import Blocked, GuestClient, OutOfTime, parse_range
 from pipeline import merge_cards
-from search_source import parse_search_html, run_searches, search_params
+from search_source import RETRY_COOLDOWN, parse_search_html, run_searches, search_params
 
 
 def search_card(jid, title, company, location, salary=None):
@@ -57,6 +56,9 @@ POSTING = """
 """
 
 
+THROTTLED = "429"   # a page still 429 after the client's retries
+
+
 class FakeClient:
     """Serves canned responses in order; a response that is an int is an HTTP block."""
 
@@ -84,6 +86,9 @@ class FakeClient:
         self.calls.append((url, params, delay))
         self.requests += 1
         r = self.responses.pop(0) if self.responses else None
+        self.throttled = r == THROTTLED
+        if self.throttled:
+            return None
         if isinstance(r, int):
             self.blocked = r
             raise Blocked(r)
@@ -148,6 +153,32 @@ class RunSearchesTest(unittest.TestCase):
         cards, info = run_searches(client, [{"keywords": "a"}], 26, max_pages=5)
         self.assertEqual(len(cards), 10)
         self.assertEqual(info[0]["pages"], 2)
+
+    def test_throttled_search_resumes_after_the_others(self):
+        # "a" loses page 2 to 429s; "b" runs; then "a" resumes at page 2 after the cooldown
+        client = FakeClient([page(10), THROTTLED, page(3, 4700000000),
+                             page(10, 4500000000), page(2, 4600000000)])
+        cards, info = run_searches(client, [{"keywords": "a"}, {"keywords": "b"}], 26, max_pages=5)
+        self.assertEqual([p["keywords"] for _, p, _ in client.calls], ["a", "a", "b", "a", "a"])
+        self.assertEqual([p["start"] for _, p, _ in client.calls], [0, 10, 0, 10, 20])
+        self.assertEqual(client.calls[3][2], RETRY_COOLDOWN)
+        self.assertIsNone(client.calls[4][2])
+        self.assertEqual(len(cards), 25)
+        self.assertEqual((info[0]["pages"], info[0].get("resumed"), info[0].get("throttled")), (3, True, None))
+
+    def test_throttled_twice_gives_up_on_that_search_only(self):
+        client = FakeClient([THROTTLED, page(3, 4700000000), THROTTLED])
+        cards, info = run_searches(client, [{"keywords": "a"}, {"keywords": "b"}], 26, max_pages=5)
+        self.assertEqual(len(cards), 3)
+        self.assertTrue(info[0]["throttled"])
+        self.assertEqual(info[0]["pages"], 0)
+        self.assertEqual(info[1]["pages"], 1)
+
+    def test_block_during_resume_pass(self):
+        client = FakeClient([THROTTLED, page(3, 4700000000), 999])
+        cards, info = run_searches(client, [{"keywords": "a"}, {"keywords": "b"}], 26, max_pages=5)
+        self.assertEqual(len(cards), 3)
+        self.assertEqual([i["stopped"] for i in info], ["LinkedIn returned 999", None])
 
     def test_search_delay_only_before_later_searches(self):
         client = FakeClient([page(10), page(2, 4500000000), page(1, 4600000000)])
@@ -283,25 +314,17 @@ class PostingParseTest(unittest.TestCase):
         self.assertNotIn("Other job", self.info["description"])
 
 
-class NewJobsTruncationTest(unittest.TestCase):
-    def test_header_count_without_see_all_number(self):
-        html = ("<p>30+ new jobs in United States match your preferences.</p>"
-                '<a href="https://www.linkedin.com/comm/jobs/view/4363684466/">Security Engineer</a>'
-                "<p>Microsoft · Redmond, WA</p><a href='https://www.linkedin.com/comm/jobs/search'>See all jobs</a>")
-        self.assertEqual(parse_alert_html(html)["see_all"], 30)
-
-
 class MergeTest(unittest.TestCase):
     def card(self, jid, source="search:x"):
         return {"job_id": jid, "title": "Application Security Engineer", "company": "Acme",
                 "location": "Remote", "salary_text": None, "source": source,
                 "url": f"https://www.linkedin.com/jobs/view/{jid}/"}
 
-    def test_merge_keeps_email_salary_and_both_sources(self):
-        email = {**self.card("1", source="email"), "salary_text": "$200K"}
-        merged = merge_cards([email, self.card("1"), self.card("2")])
+    def test_merge_keeps_first_salary_and_both_sources(self):
+        first = {**self.card("1", source="search:y"), "salary_text": "$200K"}
+        merged = merge_cards([first, self.card("1"), self.card("2")])
         self.assertEqual(len(merged), 2)
-        self.assertEqual(merged[0]["sources"], ["email", "search:x"])
+        self.assertEqual(merged[0]["sources"], ["search:y", "search:x"])
         self.assertEqual(merged[0]["salary_text"], "$200K")
 
 
